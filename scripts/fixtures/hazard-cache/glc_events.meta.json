@@ -1,0 +1,11 @@
+{
+  "kind": "glc_events",
+  "count": 3,
+  "source": "TEST FIXTURE — synthetic landslide event points",
+  "source_url": "fixture://test",
+  "variable": "event lat/lon pairs (float32)",
+  "units": "degrees",
+  "period": "synthetic",
+  "retrieved_at": "1970-01-01T00:00:00.000Z",
+  "notes": "Committed test fixture (3 synthetic events), NOT real data."
+}

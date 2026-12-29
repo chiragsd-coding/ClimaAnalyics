@@ -19,7 +19,7 @@ import { join } from "node:path";
 export const HAZARD_CACHE_DIR = join(process.cwd(), ".data", "hazard-cache");
 
 export type GridMeta = {
-  kind: "worldclim_bio5" | "gfwed_fwi_top3";
+  kind: "worldclim_bio5" | "gfwed_fwi_top3" | "usdm_drought" | "ncei_snow";
   nx: number; // columns (longitude)
   ny: number; // rows (latitude)
   lon0: number; // longitude of column 0 center (°E)
@@ -150,5 +150,126 @@ export function createFwiSampler(
     const v = valueAt(g, cell.r, cell.c);
     if (Number.isNaN(v) || Math.abs(v) >= 1e30) return null;
     return { fwi: v };
+  };
+}
+
+/**
+ * U.S. Drought Monitor county percent-area D2–D4 sampler (drought.md fallback 1,
+ * the substitute for the unreachable SPEI-GDM primary). Grid value = F, the
+ * mean share (0–1) of the county's area in D2–D4 over 2000–2022, tiled on a
+ * 0.25° grid by nearest county internal point. Strict nearest cell: NaN (outside
+ * the U.S.) returns null → caller keeps its "not assessed" fallback.
+ */
+export function createDroughtSampler(
+  dir: string = HAZARD_CACHE_DIR
+): ((lat: number, lon: number) => { f: number } | null) | null {
+  const g = loadGrid(dir, "usdm_drought_f");
+  if (!g) return null;
+  return (lat, lon) => {
+    const cell = cellAt(g, lat, lon);
+    if (!cell) return null;
+    const v = valueAt(g, cell.r, cell.c);
+    if (Number.isNaN(v) || v < 0 || v > 1) return null;
+    return { f: v };
+  };
+}
+
+/**
+ * NOAA NCEI U.S. Climate Normals station snow-depth climatology sampler
+ * (snow-load.md fallback 1, the substitute for the credential-gated ERA5
+ * primary). Grid value = deepest NCEI snow-depth threshold reached at the
+ * nearest station within 0.5° (cm: 50.8 / 25.4 / 5.08 / 0 = none reached).
+ * NaN (no station nearby / outside the U.S.) → null → caller's fallback 2.
+ */
+export function createSnowSampler(
+  dir: string = HAZARD_CACHE_DIR
+): ((lat: number, lon: number) => { depthCm: number } | null) | null {
+  const g = loadGrid(dir, "ncei_snow_maxdepth");
+  if (!g) return null;
+  return (lat, lon) => {
+    const cell = cellAt(g, lat, lon);
+    if (!cell) return null;
+    const v = valueAt(g, cell.r, cell.c);
+    if (Number.isNaN(v) || v < 0) return null;
+    return { depthCm: v };
+  };
+}
+
+/**
+ * NASA Global Landslide Catalog event sampler (landslide.md fallback 1 — the
+ * SEDAC hazard layer is unreachable). Cache = a flat list of catalog event
+ * lat/lon pairs; the sampler counts catalog events within 10 km of a point.
+ * Returns null when the cache is absent → caller's "not assessed" fallback.
+ */
+export type EventMeta = {
+  kind: "glc_events";
+  count: number;
+  source: string;
+  source_url: string;
+  variable: string;
+  units: string;
+  period: string;
+  retrieved_at: string;
+  notes?: string;
+};
+
+const GLC_NEAR_KM = 10;
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+
+export function createLandslideSampler(
+  dir: string = HAZARD_CACHE_DIR
+): ((lat: number, lon: number) => { events: number } | null) | null {
+  const metaPath = join(dir, "glc_events.meta.json");
+  const binPath = join(dir, "glc_events.f32");
+  if (!existsSync(metaPath) || !existsSync(binPath)) return null;
+  let meta: EventMeta;
+  try {
+    meta = JSON.parse(readFileSync(metaPath, "utf8")) as EventMeta;
+  } catch {
+    return null;
+  }
+  if (!meta || meta.kind !== "glc_events" || typeof meta.count !== "number") return null;
+  let data: Float32Array;
+  try {
+    const buf = readFileSync(binPath);
+    if (buf.byteLength < meta.count * 2 * 4) return null;
+    data = new Float32Array(buf.buffer, buf.byteOffset, meta.count * 2);
+  } catch {
+    return null;
+  }
+  // 1° buckets (~111 km) — every event within 10 km lies in the point's own or
+  // one of the 8 neighbouring buckets.
+  const buckets = new Map<string, number[]>();
+  for (let i = 0; i < meta.count; i++) {
+    const lat = data[i * 2];
+    const lon = data[i * 2 + 1];
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    const key = `${Math.floor(lat)}|${Math.floor(lon)}`;
+    const b = buckets.get(key);
+    if (b) b.push(i);
+    else buckets.set(key, [i]);
+  }
+  return (lat, lon) => {
+    const r0 = Math.floor(lat);
+    const c0 = Math.floor(lon);
+    let n = 0;
+    for (let dr = -1; dr <= 1; dr++) {
+      for (let dc = -1; dc <= 1; dc++) {
+        const b = buckets.get(`${r0 + dr}|${c0 + dc}`);
+        if (!b) continue;
+        for (const i of b) {
+          if (haversineKm(lat, lon, data[i * 2], data[i * 2 + 1]) <= GLC_NEAR_KM) n++;
+        }
+      }
+    }
+    return { events: n };
   };
 }

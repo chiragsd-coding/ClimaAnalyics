@@ -6,7 +6,7 @@
  *
  *   bun scripts/refresh-hazard-data.ts            # all datasets (skips completed steps)
  *   bun scripts/refresh-hazard-data.ts --force    # re-download everything
- *   bun scripts/refresh-hazard-data.ts --only wind|heat|fire
+ *   bun scripts/refresh-hazard-data.ts --only wind|heat|fire|snow
  *
  * Steps (each independently best-effort — a failure keeps that hazard's
  * documented fallback; the others still refresh):
@@ -21,7 +21,7 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { inflateRawSync } from "node:zlib";
+import { gunzipSync, inflateRawSync } from "node:zlib";
 import { ensureIbtracsTracks } from "~/lib/scoring";
 import { HAZARD_CACHE_DIR, type GridMeta } from "~/lib/hazard-cache";
 
@@ -29,7 +29,7 @@ const FORCE = process.argv.includes("--force");
 const ONLY = (() => {
   const i = process.argv.indexOf("--only");
   const v = i >= 0 ? process.argv[i + 1] : null;
-  return v === "wind" || v === "heat" || v === "fire" ? v : null;
+  return v === "wind" || v === "heat" || v === "fire" || v === "snow" ? v : null;
 })();
 
 const done: string[] = [];
@@ -477,12 +477,158 @@ async function gfwed(): Promise<void> {
   console.log(`fire: FWI peak-season grid ${nx}×${ny}, ${valid} valid cells`);
 }
 
+// ---------------------------------------------------------------------------
+// SNOW_LOAD — NOAA NCEI U.S. Climate Normals 1991–2020 (snow-load.md fallback 1)
+// ---------------------------------------------------------------------------
+const NCEI_SNOW_ARCHIVE =
+  "https://www.ncei.noaa.gov/data/normals-monthly/1991-2020/archive/us-climate-normals_1991-2020_v1.0.1_monthly_precipitation_by-variable_c20230404.tar.gz";
+
+/** Minimal tar (ustar) walker — enough to pull the two files we need out of the NCEI archive. */
+function tarEntries(buf: Buffer): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  let p = 0;
+  while (p + 512 <= buf.byteLength) {
+    const nameEnd = buf.indexOf(0, p);
+    const name = buf.toString("utf8", p, nameEnd > p && nameEnd < p + 100 ? nameEnd : p + 100);
+    if (!name) break;
+    const sizeField = buf.toString("utf8", p + 124, p + 136).replace(/\0.*$/, "").trim();
+    const size = parseInt(sizeField || "0", 8);
+    if (!Number.isFinite(size) || size < 0) break;
+    const data = buf.subarray(p + 512, p + 512 + size);
+    out.set(name.replace(/^\.\//, ""), data);
+    p += 512 + Math.ceil(size / 512) * 512;
+  }
+  return out;
+}
+
+async function nceiSnow(): Promise<void> {
+  mkdirSync(HAZARD_CACHE_DIR, { recursive: true });
+  const f32Path = join(HAZARD_CACHE_DIR, "ncei_snow_maxdepth.f32");
+  const metaPath = join(HAZARD_CACHE_DIR, "ncei_snow_maxdepth.meta.json");
+  if (existsSync(f32Path) && !FORCE) {
+    console.log("snow: NCEI cache already present");
+    return;
+  }
+  const tarPath = join(HAZARD_CACHE_DIR, "ncei_normals_monthly_precip_1991-2020.tar.gz");
+  if (FORCE || !existsSync(tarPath)) {
+    console.log("snow: downloading NCEI 1991–2020 monthly normals archive (~21 MB)…");
+    await fetchToFile(NCEI_SNOW_ARCHIVE, tarPath);
+  }
+  const entries = tarEntries(gunzipSync(readFileSync(tarPath)));
+  const findEntry = (suffix: string): Buffer => {
+    for (const [n, d] of entries) if (n.endsWith(suffix)) return d;
+    throw new Error(`ncei: ${suffix} not found in archive`);
+  };
+  // station inventory: GHCN id, lat, lon, elev, name…
+  const stations = new Map<string, { lat: number; lon: number }>();
+  for (const line of findEntry("mly_inventory_30yr.txt").toString("utf8").split("\n")) {
+    const t = line.trim().split(/\s+/);
+    if (t.length < 3) continue;
+    const lat = parseFloat(t[1]);
+    const lon = parseFloat(t[2]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    stations.set(t[0], { lat, lon });
+  }
+  // monthly snow-depth day counts at NCEI's own thresholds (inches): ≥2 in,
+  // ≥10 in, ≥20 in. "Deepest threshold reached in any month" → band lower bound.
+  const csv = findEntry("mly-snwd-avgnds-custom-30yr.csv").toString("utf8").split("\n");
+  const head = csv[0].split(",");
+  const col = (name: string): number => {
+    const i = head.indexOf(name);
+    if (i < 0) throw new Error(`ncei: column ${name} missing`);
+    return i;
+  };
+  const iId = col("GHCN_ID");
+  const i2 = col("MLY-SNWD-AVGNDS-GE002WI");
+  const i10 = col("MLY-SNWD-AVGNDS-GE010WI");
+  const i20 = col("MLY-SNWD-AVGNDS-GE020WI");
+  const deepest = new Map<string, number>(); // cm
+  for (let r = 1; r < csv.length; r++) {
+    const line = csv[r];
+    if (!line) continue;
+    const f = line.split(",");
+    const id = f[iId];
+    if (!id) continue;
+    const v2 = parseFloat(f[i2]);
+    const v10 = parseFloat(f[i10]);
+    const v20 = parseFloat(f[i20]);
+    let d = deepest.get(id) ?? 0;
+    if (v20 > 0) d = Math.max(d, 50.8);
+    else if (v10 > 0) d = Math.max(d, 25.4);
+    else if (v2 > 0) d = Math.max(d, 5.08);
+    deepest.set(id, d);
+  }
+  // Rasterize onto a 0.25° grid over the U.S. station footprint (CONUS + AK + HI):
+  // each cell takes the nearest station within 0.5° (~55 km); NaN otherwise.
+  const NX = 425, NY = 217, LON0 = -170, LAT0 = 72, STEP = 0.25;
+  const grid = new Float32Array(NX * NY).fill(NaN);
+  const buckets = new Map<string, { lat: number; lon: number; d: number }[]>();
+  let withSnow = 0;
+  for (const [id, d] of deepest) {
+    const st = stations.get(id);
+    if (!st) continue;
+    if (st.lat < 18 || st.lat > 72 || st.lon < -170 || st.lon > -64) continue;
+    const key = `${Math.floor((st.lat - 18) / STEP)}|${Math.floor((st.lon + 170) / STEP)}`;
+    const b = buckets.get(key);
+    if (b) b.push({ lat: st.lat, lon: st.lon, d });
+    else buckets.set(key, [{ lat: st.lat, lon: st.lon, d }]);
+    if (d > 0) withSnow++;
+  }
+  for (let r = 0; r < NY; r++) {
+    const lat = LAT0 - r * STEP;
+    for (let c = 0; c < NX; c++) {
+      const lon = LON0 + c * STEP;
+      const br = Math.floor((lat - 18) / STEP);
+      const bc = Math.floor((lon + 170) / STEP);
+      let best: { d: number; dist2: number } | null = null;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          const b = buckets.get(`${br + dr}|${bc + dc}`);
+          if (!b) continue;
+          for (const s of b) {
+            const dLat = Math.abs(s.lat - lat);
+            const dLon = Math.abs(s.lon - lon);
+            if (dLat > 0.5 || dLon > 0.5) continue;
+            const dist2 = dLat * dLat + dLon * dLon;
+            if (!best || dist2 < best.dist2) best = { d: s.d, dist2 };
+          }
+        }
+      }
+      if (best) grid[r * NX + c] = best.d;
+    }
+  }
+  const meta: GridMeta = {
+    kind: "ncei_snow",
+    nx: NX,
+    ny: NY,
+    lon0: LON0,
+    lat0: LAT0,
+    dLon: STEP,
+    dLat: -STEP,
+    source: "NOAA NCEI U.S. Climate Normals 1991–2020 — monthly snow-depth day counts by station",
+    source_url: NCEI_SNOW_ARCHIVE,
+    variable: "deepest NCEI snow-depth threshold reached in any month (GE002WI→5.08 cm, GE010WI→25.4 cm, GE020WI→50.8 cm)",
+    units: "cm",
+    period: "1991–2020",
+    retrieved_at: new Date().toISOString(),
+    notes:
+      "snow-load.md fallback 1 (ERA5 primary needs a CDS API token). Station climatology tiled on a 0.25° grid by nearest station within 0.5°; " +
+      "NaN = no station nearby / outside the U.S. Always scored low_confidence; proxy cannot exceed band 4.",
+  };
+  writeFileSync(f32Path, Buffer.from(grid.buffer, grid.byteOffset, grid.byteLength));
+  writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  let valid = 0;
+  for (let i = 0; i < grid.length; i++) if (!Number.isNaN(grid[i])) valid++;
+  console.log(`snow: ${stations.size} stations, ${deepest.size} with snow stats (${withSnow} reaching ≥2 in), ${valid} grid cells`);
+}
+
 async function main(): Promise<void> {
   console.log(`hazard cache → ${HAZARD_CACHE_DIR}`);
   mkdirSync(HAZARD_CACHE_DIR, { recursive: true });
   if (!ONLY || ONLY === "wind") await runStep("wind", ibtracs);
   if (!ONLY || ONLY === "heat") await runStep("heat", worldclim);
   if (!ONLY || ONLY === "fire") await runStep("fire", gfwed);
+  if (!ONLY || ONLY === "snow") await runStep("snow", nceiSnow);
   console.log(`done: ${done.join(", ") || "none"}${failed.length ? `; FAILED: ${failed.join("; ")}` : ""}`);
   if (failed.length) process.exitCode = 2;
 }

@@ -18,7 +18,14 @@
 import { readFileSync, existsSync, mkdirSync, copyFileSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { join } from "node:path";
-import { createBio5Sampler, createFwiSampler, HAZARD_CACHE_DIR } from "~/lib/hazard-cache";
+import {
+  createBio5Sampler,
+  createDroughtSampler,
+  createFwiSampler,
+  createLandslideSampler,
+  createSnowSampler,
+  HAZARD_CACHE_DIR,
+} from "~/lib/hazard-cache";
 import { db, type AreaRow, type AnalysisRow } from "~/lib/db";
 
 // ---------------------------------------------------------------------------
@@ -489,6 +496,12 @@ export type StructureLayers = {
   heat: ((lat: number, lon: number) => { t: number } | null) | null;
   /** GFWED FWI peak-season sampler from the hazard cache; null ⇒ cache absent (fallback). */
   fire: ((lat: number, lon: number) => { fwi: number } | null) | null;
+  /** U.S. Drought Monitor D2–D4 percent-area sampler; null ⇒ cache absent (fallback). */
+  drought?: ((lat: number, lon: number) => { f: number } | null) | null;
+  /** NCEI normals station snow-depth climatology sampler; null ⇒ cache absent (fallback). */
+  snow?: ((lat: number, lon: number) => { depthCm: number } | null) | null;
+  /** NASA Global Landslide Catalog event sampler; null ⇒ cache absent (fallback). */
+  landslide?: ((lat: number, lon: number) => { events: number } | null) | null;
 };
 
 function percentOf(n: number, total: number): number {
@@ -632,8 +645,34 @@ export function evaluateStructure(
         break;
       }
       case "SNOW_LOAD": {
-        // ERA5 snow-water-equivalent climatology requires a CDS token; not
-        // reachable here. snow-load.md fallback 2.
+        // Real-data path: NOAA/NCEI U.S. Climate Normals 1991–2020 station
+        // snow-depth climatology from the hazard cache. This is snow-load.md
+        // fallback 1 (the ERA5 primary needs a CDS API token this deployment
+        // does not hold), with the fallback's own bands exactly:
+        // ≥50 cm → 4; 25–50 cm → 3; 5–25 cm → 2; <5 cm → 1. Always
+        // low_confidence (spec: "Flag low_confidence").
+        const sampled = layers.snow?.(lat, lon) ?? null;
+        if (sampled) {
+          const D = sampled.depthCm;
+          const score = D >= 50 ? 4 : D >= 25 ? 3 : D >= 5 ? 2 : 1;
+          out.push({
+            d,
+            score,
+            missing: false,
+            low_confidence: true,
+            coverage_ok: true,
+            dataset:
+              "NOAA/NCEI U.S. Climate Normals 1991–2020 station snow-depth climatology (snow-load.md fallback 1) — real cached data",
+            resolution_km: 25,
+            attribution: "NOAA NCEI U.S. Climate Normals 1991–2020 — U.S. public domain",
+            note:
+              "station climatological snow depth (deepest NCEI threshold reached), not an ERA5 SWE-derived design load; " +
+              "U.S.-only; proxy cannot exceed 4; understates alpine extremes",
+            raw: D,
+          });
+          break;
+        }
+        // Fallback 2: no ERA5 (credential-gated) and no NCEI cell at this point.
         out.push({
           d,
           score: 1,
@@ -687,8 +726,32 @@ export function evaluateStructure(
         break;
       }
       case "DROUGHT": {
-        // SPEI-GDM (spei.csic.es) is egress-blocked from this box; U.S. DM
-        // not wired. drought.md fallback 2 → skip with visible "not assessed".
+        // Real-data path: U.S. Drought Monitor county percent-area in D2–D4,
+        // 2000–2022, from the hazard cache. drought.md fallback 1 — the
+        // SPEI-GDM primary (spei.csic.es) is unreachable from this deployment.
+        // Same F bands as the primary exactly: F<0.10→1, <0.20→2, <0.30→3,
+        // <0.40→4, ≥0.40→5. low_confidence: county-level, U.S.-only substitute.
+        const sampled = layers.drought?.(lat, lon) ?? null;
+        if (sampled) {
+          const F = sampled.f;
+          const score = F < 0.1 ? 1 : F < 0.2 ? 2 : F < 0.3 ? 3 : F < 0.4 ? 4 : 5;
+          out.push({
+            d,
+            score,
+            missing: false,
+            low_confidence: true,
+            coverage_ok: true,
+            dataset:
+              "U.S. Drought Monitor county percent-area D2–D4, 2000–2022 (drought.md fallback 1) — real cached data",
+            resolution_km: 28,
+            attribution: "U.S. Drought Monitor, University of Nebraska-Lincoln / NOAA / USDA",
+            note:
+              "SPEI-GDM (primary) unreachable; U.S.-only county-level substitution; F = mean share of county area in D2–D4",
+            raw: F,
+          });
+          break;
+        }
+        // Fallback 2: SPEI-GDM unreachable and no USDM cell (outside the U.S.).
         out.push({
           d,
           score: null,
@@ -703,8 +766,33 @@ export function evaluateStructure(
         break;
       }
       case "LANDSLIDE": {
-        // SEDAC (bot-blocked) and NASA GLC export not ingested here.
-        // landslide.md fallback 2 → "not assessed", weights renormalise.
+        // Real-data path: NASA Global Landslide Catalog event-density proxy
+        // from the hazard cache — landslide.md fallback 1, because the SEDAC
+        // hazard layer (DOI 10.7927/H4P848VZ) is unreachable. Spec rule:
+        // score 3 if ≥1 catalog event within 10 km, else 1; both flagged
+        // low_confidence.
+        const sampled = layers.landslide?.(lat, lon) ?? null;
+        if (sampled) {
+          const score = sampled.events >= 1 ? 3 : 1;
+          out.push({
+            d,
+            score,
+            missing: false,
+            low_confidence: true,
+            coverage_ok: true,
+            dataset:
+              "NASA Global Landslide Catalog event-density proxy, events within 10 km (landslide.md fallback 1) — real cached data",
+            resolution_km: 10,
+            attribution:
+              "NASA Global Landslide Catalog (Kirschbaum et al. 2010, 2015) — citation required",
+            note:
+              "susceptibility raster (SEDAC) unreachable; event-density proxy cannot exceed 3; " +
+              "absence of catalog events ≠ absence of hazard",
+            raw: sampled.events,
+          });
+          break;
+        }
+        // Fallback 2: neither the SEDAC layer nor the GLC catalog is cached.
         out.push({
           d,
           score: null,
@@ -800,6 +888,9 @@ export async function runAnalysisForArea(
     // Real hazard caches (best effort): null ⇒ documented fallback path.
     heat: createBio5Sampler(),
     fire: createFwiSampler(),
+    drought: createDroughtSampler(),
+    snow: createSnowSampler(),
+    landslide: createLandslideSampler(),
   };
 
   // -- per-structure scoring ------------------------------------------------
@@ -939,9 +1030,15 @@ export async function runAnalysisForArea(
         WILDFIRE: layers.fire
           ? "GFWED (MERRA-2) FWI climatology 1981–2010"
           : "not available in this deployment",
-        SNOW_LOAD: "not available in this deployment",
-        DROUGHT: "not available in this deployment",
-        LANDSLIDE: "not available in this deployment",
+        SNOW_LOAD: layers.snow
+          ? "NCEI U.S. Climate Normals 1991–2020 station snow-depth climatology (fallback 1)"
+          : "not available in this deployment",
+        DROUGHT: layers.drought
+          ? "U.S. Drought Monitor county D2–D4 percent-area 2000–2022 (fallback 1)"
+          : "not available in this deployment",
+        LANDSLIDE: layers.landslide
+          ? "NASA Global Landslide Catalog event-density proxy (fallback 1)"
+          : "not available in this deployment",
       },
     };
     db.run(

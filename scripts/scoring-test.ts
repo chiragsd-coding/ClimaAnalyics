@@ -21,7 +21,13 @@ import {
   type EvaluatedDimension,
   type StructureLayers,
 } from "~/lib/scoring";
-import { createBio5Sampler, createFwiSampler } from "~/lib/hazard-cache";
+import {
+  createBio5Sampler,
+  createDroughtSampler,
+  createFwiSampler,
+  createLandslideSampler,
+  createSnowSampler,
+} from "~/lib/hazard-cache";
 
 let failures = 0;
 function check(name: string, got: unknown, want: unknown, tol = 1e-6): void {
@@ -247,6 +253,171 @@ console.log("hazard cache (fixture-backed) — real-data path, fallback path, pr
   check("combine with real dims: R in 1..5", Number.isInteger(combined.R) && combined.R >= 1 && combined.R <= 5, true);
   check("combine with real dims: status scored", combined.status, "scored");
   check("combine with real dims: dominant set", typeof combined.dominant, "string");
+}
+
+// -- drought / landslide / snow-load: fixture-backed evaluator tests ----------
+console.log("hazard cache (fixture-backed) — drought, landslide, snow-load:");
+{
+  const FIXTURE_DIR = join(process.cwd(), "scripts", "fixtures", "hazard-cache");
+  const droughtFix = createDroughtSampler(FIXTURE_DIR);
+  const snowFix = createSnowSampler(FIXTURE_DIR);
+  const landFix = createLandslideSampler(FIXTURE_DIR);
+  check("fixture drought sampler loads", droughtFix !== null, true);
+  check("fixture snow sampler loads", snowFix !== null, true);
+  check("fixture landslide sampler loads", landFix !== null, true);
+  const baseLayers = {
+    windCell: () => null,
+    srtm: () => null,
+    osm: null,
+    heat: null,
+    fire: null,
+    drought: droughtFix,
+    snow: snowFix,
+    landslide: landFix,
+  };
+  const dimIn = (climate: string, lat: number, lon: number, d: string): EvaluatedDimension => {
+    const e = evaluateStructure(lat, lon, { climate, ...baseLayers } as StructureLayers).find((x) => x.d === d);
+    if (!e) throw new Error(`${d} dimension missing for climate ${climate}`);
+    return e;
+  };
+
+  // DROUGHT — drought.md fallback 1 (U.S. Drought Monitor), same F bands:
+  // <0.10→1, 0.10–0.20→2, 0.20–0.30→3, 0.30–0.40→4, ≥0.40→5
+  const droughtCases: [string, number, number, number][] = [
+    ["F=0.02 → 1", 1.5, -90, 1],
+    ["F=0.12 → 2", 1.5, -89.5, 2],
+    ["F=0.22 → 3", 1.5, -89, 3],
+    ["F=0.32 → 4", 1.5, -88.5, 4],
+    ["F=0.45 → 5", 1.5, -88, 5],
+    ["F=0.10 → 2 (boundary)", 1.0, -90, 2],
+    ["F=0.20 → 3 (boundary)", 1.0, -89.5, 3],
+    ["F=0.30 → 4 (boundary)", 1.0, -89, 4],
+    ["F=0.40 → 5 (boundary)", 1.0, -88.5, 5],
+    ["F=0.099 → 1", 1.0, -87.5, 1],
+    ["F=0.199 → 2", 1.0, -87, 2],
+    ["F=0.299 → 3", 1.0, -86.5, 3],
+    ["F=0.399 → 4", 1.0, -86, 4],
+  ];
+  for (const [name, lat, lon, want] of droughtCases) {
+    check(`drought ${name}`, dimIn("arid", lat, lon, "DROUGHT").score, want);
+  }
+  const droughtReal = dimIn("arid", 1.5, -90, "DROUGHT");
+  check("drought real-path provenance", droughtReal.dataset?.startsWith("U.S. Drought Monitor county percent-area D2–D4"), true);
+  check("drought real-path flagged low_confidence (USDM substitution for SPEI-GDM)", droughtReal.low_confidence, true);
+  check("drought real-path coverage_ok", droughtReal.coverage_ok, true);
+  check("drought real-path raw = F", droughtReal.raw, 0.02, 1e-5);
+  check("drought real-path attribution", droughtReal.attribution?.includes("University of Nebraska-Lincoln"), true);
+  // NaN cell (outside the U.S.) → unchanged "not assessed" fallback
+  const droughtNone = dimIn("arid", 1.5, -87.5, "DROUGHT");
+  check("drought no-cell fallback score", droughtNone.score, null);
+  check("drought no-cell fallback missing", droughtNone.missing, true);
+  check("drought no-cell fallback label unchanged", droughtNone.dataset, "not ingested — SPEI Global Drought Monitor (spei.csic.es) unreachable");
+
+  // SNOW_LOAD — snow-load.md fallback 1 (NCEI normals), bands:
+  // <5→1, 5–25→2, 25–50→3, ≥50→4; always low_confidence
+  const snowCases: [string, number, number, number][] = [
+    ["D=0 → 1", 1.5, -90, 1],
+    ["D=5.08 → 2", 1.5, -89.5, 2],
+    ["D=25.4 → 3", 1.5, -89, 3],
+    ["D=50.8 → 4", 1.5, -88.5, 4],
+    ["D=4.9 → 1", 1.5, -87.5, 1],
+    ["D=24.9 → 2", 1.5, -87, 2],
+    ["D=49.9 → 3", 1.5, -86.5, 3],
+    ["D=5 → 2 (boundary)", 1.0, -90, 2],
+    ["D=25 → 3 (boundary)", 1.0, -89.5, 3],
+    ["D=50 → 4 (boundary)", 1.0, -89, 4],
+  ];
+  for (const [name, lat, lon, want] of snowCases) {
+    check(`snow ${name}`, dimIn("continental", lat, lon, "SNOW_LOAD").score, want);
+  }
+  const snowReal = dimIn("continental", 1.5, -89, "SNOW_LOAD");
+  check("snow real-path provenance", snowReal.dataset?.startsWith("NOAA/NCEI U.S. Climate Normals 1991–2020"), true);
+  check("snow real-path flagged low_confidence", snowReal.low_confidence, true);
+  check("snow real-path coverage_ok", snowReal.coverage_ok, true);
+  check("snow real-path raw = depth cm", snowReal.raw, 25.4, 1e-5);
+  // NaN cell (no station within 0.5°) → fallback 2 (score 1, no coverage)
+  const snowNone = dimIn("continental", 1.5, -88, "SNOW_LOAD");
+  check("snow no-cell fallback score", snowNone.score, 1);
+  check("snow no-cell fallback label unchanged", snowNone.dataset, "not ingested — ERA5 monthly snow depth (CDS, credential-gated)");
+  check("snow no-cell fallback coverage_ok", snowNone.coverage_ok, false);
+  check("snow no-cell fallback low_confidence", snowNone.low_confidence, true);
+
+  // LANDSLIDE — landslide.md fallback 1 (GLC event-density proxy):
+  // score 3 if ≥1 catalog event within 10 km, else 1; both low_confidence
+  const landNear = dimIn("alpine", 1.5, -90, "LANDSLIDE");
+  check("landslide event at point → 3", landNear.score, 3);
+  check("landslide real-path provenance", landNear.dataset?.startsWith("NASA Global Landslide Catalog event-density proxy"), true);
+  check("landslide real-path flagged low_confidence", landNear.low_confidence, true);
+  check("landslide real-path coverage_ok", landNear.coverage_ok, true);
+  check("landslide real-path raw = events within 10 km", landNear.raw, 1);
+  check("landslide event 2.2 km away → 3", dimIn("alpine", 1.5, -89.5, "LANDSLIDE").score, 3);
+  const landFar = dimIn("alpine", 1.0, -90, "LANDSLIDE"); // nearest event 22 km away
+  check("landslide event 22 km away → 1", landFar.score, 1);
+  check("landslide no events → raw 0", landFar.raw, 0);
+  check("landslide no events still low_confidence", landFar.low_confidence, true);
+  check("landslide far from events → 1", dimIn("alpine", 1.5, -80, "LANDSLIDE").score, 1);
+
+  // fallback path when the cache is absent (empty dir ⇒ samplers null)
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join: joinOs } = await import("node:path");
+  const emptyDir2 = mkdtempSync(joinOs(tmpdir(), "hazard-cache-empty2-"));
+  check("drought sampler returns null on empty cache dir", createDroughtSampler(emptyDir2) === null, true);
+  check("snow sampler returns null on empty cache dir", createSnowSampler(emptyDir2) === null, true);
+  check("landslide sampler returns null on empty cache dir", createLandslideSampler(emptyDir2) === null, true);
+  const layersNone2: StructureLayers = {
+    climate: "alpine",
+    windCell: () => null,
+    srtm: () => null,
+    osm: null,
+    heat: null,
+    fire: null,
+    drought: null,
+    snow: null,
+    landslide: null,
+  };
+  const alpineNone = evaluateStructure(1.5, -90, layersNone2);
+  check("fallback drought missing (cache absent)", alpineNone.find((x) => x.d === "DROUGHT")?.missing, undefined); // arid only — not applicable to alpine
+  check("fallback snow label (cache absent)", alpineNone.find((x) => x.d === "SNOW_LOAD")!.dataset, "not ingested — ERA5 monthly snow depth (CDS, credential-gated)");
+  check("fallback landslide missing (cache absent)", alpineNone.find((x) => x.d === "LANDSLIDE")!.missing, true);
+  check("fallback landslide label (cache absent)", alpineNone.find((x) => x.d === "LANDSLIDE")!.dataset, "not ingested — Global Landslide Hazard Distribution (SEDAC, DOI 10.7927/H4P848VZ)");
+  const aridNone = evaluateStructure(1.5, -90, { ...layersNone2, climate: "arid" });
+  check("fallback drought missing (cache absent, arid)", aridNone.find((x) => x.d === "DROUGHT")!.missing, true);
+  check("fallback drought label (cache absent)", aridNone.find((x) => x.d === "DROUGHT")!.dataset, "not ingested — SPEI Global Drought Monitor (spei.csic.es) unreachable");
+
+  // Miami tropical demo must be unaffected: the three hazards are not in the
+  // tropical applicability set, so real samplers change nothing for tropical.
+  const tropWithout = evaluateStructure(25.77, -80.19, { climate: "tropical", windCell: () => null, srtm: () => null, osm: null, heat: null, fire: null });
+  const tropWith = evaluateStructure(25.77, -80.19, { climate: "tropical", ...baseLayers } as StructureLayers);
+  check(
+    "tropical dims exclude DROUGHT/SNOW_LOAD/LANDSLIDE",
+    tropWith.some((x) => x.d === "DROUGHT" || x.d === "SNOW_LOAD" || x.d === "LANDSLIDE"),
+    false
+  );
+  check(
+    "tropical dims identical with vs without the new samplers",
+    JSON.stringify(tropWith),
+    JSON.stringify(tropWithout)
+  );
+  check(
+    "tropical combined R identical with vs without the new samplers",
+    `${combine("tropical", tropWith).R}:${combine("tropical", tropWith).blend}`,
+    `${combine("tropical", tropWithout).R}:${combine("tropical", tropWithout).blend}`
+  );
+
+  // provenance shape + combination with the new real dims stays 1..5 and honest
+  const aridDims = evaluateStructure(1.5, -90, { climate: "arid", ...baseLayers } as StructureLayers);
+  const aridSources: Record<string, unknown> = {};
+  for (const e of aridDims) aridSources[e.d] = { dataset: e.dataset, status: e.missing ? "not_assessed" : "scored" };
+  check("sources JSON records real drought source", JSON.stringify(aridSources).includes("U.S. Drought Monitor"), true);
+  const alpineDims = evaluateStructure(1.5, -90, { climate: "alpine", ...baseLayers } as StructureLayers);
+  check("sources JSON records real snow source", JSON.stringify(alpineDims).includes("NOAA/NCEI U.S. Climate Normals"), true);
+  check("sources JSON records real landslide source", JSON.stringify(alpineDims).includes("NASA Global Landslide Catalog"), true);
+  for (const [climate, dims] of [["arid", aridDims], ["alpine", alpineDims]] as const) {
+    const c = combine(climate, dims);
+    check(`combine (${climate}) with new real dims: R in 1..5`, Number.isInteger(c.R) && c.R >= 1 && c.R <= 5, true);
+    check(`combine (${climate}) with new real dims: status scored`, c.status, "scored");
+  }
 }
 
 // -- demo area run ------------------------------------------------------------

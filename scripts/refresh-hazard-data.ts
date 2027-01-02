@@ -6,7 +6,7 @@
  *
  *   bun scripts/refresh-hazard-data.ts            # all datasets (skips completed steps)
  *   bun scripts/refresh-hazard-data.ts --force    # re-download everything
- *   bun scripts/refresh-hazard-data.ts --only wind|heat|fire|snow
+ *   bun scripts/refresh-hazard-data.ts --only wind|heat|fire|snow|drought|landslide
  *
  * Steps (each independently best-effort — a failure keeps that hazard's
  * documented fallback; the others still refresh):
@@ -17,6 +17,15 @@
  *   fire — NASA GISS GFWED v2 (MERRA-2) 12 long-term monthly-mean FWI files
  *          (1981–2010) → per-cell mean of the top-3 calendar months
  *          (wildfire.md's monthly-granularity statistic) → gfwed_fwi_top3.f32 + meta.
+ *   snow — NOAA NCEI U.S. Climate Normals 1991–2020 monthly snow-depth day
+ *          counts by station → nearest-station 0.25° grid → ncei_snow_maxdepth.f32 + meta.
+ *   drought — U.S. Drought Monitor REST API county percent-area in D2–D4,
+ *          weekly 2000–2022, one call per state → mean F per county → Census
+ *          2020 county internal points → usdm_drought_f.f32 + meta.
+ *   landslide — ThinkHazard! (GFDRR) landslide hazard level per U.S. county
+ *          (state report GeoJSON, one call per state) → 0.25° grid →
+ *          thinkhazard_landslide.f32 + meta. Substitute source: NASA GLC and
+ *          SEDAC are unreachable from this box.
  */
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -29,7 +38,9 @@ const FORCE = process.argv.includes("--force");
 const ONLY = (() => {
   const i = process.argv.indexOf("--only");
   const v = i >= 0 ? process.argv[i + 1] : null;
-  return v === "wind" || v === "heat" || v === "fire" || v === "snow" ? v : null;
+  return v === "wind" || v === "heat" || v === "fire" || v === "snow" || v === "drought" || v === "landslide"
+    ? v
+    : null;
 })();
 
 const done: string[] = [];
@@ -622,6 +633,353 @@ async function nceiSnow(): Promise<void> {
   console.log(`snow: ${stations.size} stations, ${deepest.size} with snow stats (${withSnow} reaching ≥2 in), ${valid} grid cells`);
 }
 
+// ---------------------------------------------------------------------------
+// DROUGHT — U.S. Drought Monitor county percent-area D2–D4 (drought.md fallback 1)
+// ---------------------------------------------------------------------------
+const USDM_BASE =
+  "https://usdmdataservices.unl.edu/api/CountyStatistics/GetDroughtSeverityStatisticsByAreaPercent";
+const USDM_START = "01/01/2000";
+const USDM_END = "12/31/2022";
+const GAZETTEER_URL =
+  "https://www2.census.gov/geo/docs/maps-data/data/gazetteer/2020_Gazetteer/2020_Gaz_counties_national.zip";
+// 50 states + DC + PR: one USDM call per state returns every county of that state.
+const USDM_STATES =
+  "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA PR RI SC SD TN TX UT VT VA WA WV WI WY".split(
+    " "
+  );
+// Shared U.S. raster footprint for the US-only hazard caches (snow, drought, landslide).
+const US_NX = 425;
+const US_NY = 217;
+const US_LON0 = -170;
+const US_LAT0 = 72;
+const US_STEP = 0.25;
+
+async function usdmDrought(): Promise<void> {
+  mkdirSync(HAZARD_CACHE_DIR, { recursive: true });
+  const f32Path = join(HAZARD_CACHE_DIR, "usdm_drought_f.f32");
+  const metaPath = join(HAZARD_CACHE_DIR, "usdm_drought_f.meta.json");
+  if (existsSync(f32Path) && !FORCE) {
+    console.log("drought: USDM cache already present");
+    return;
+  }
+  // County FIPS → internal point (Census 2020 Gazetteer).
+  const gazPath = join(HAZARD_CACHE_DIR, "2020_Gaz_counties_national.zip");
+  if (FORCE || !existsSync(gazPath)) {
+    console.log("drought: downloading Census 2020 county gazetteer (~140 KB)…");
+    await fetchToFile(GAZETTEER_URL, gazPath);
+  }
+  const gazTxt = zipExtract(readFileSync(gazPath), "2020_Gaz_counties_national.txt").toString("utf8");
+  const counties = new Map<string, { lat: number; lon: number }>();
+  for (const line of gazTxt.split("\n").slice(1)) {
+    const f = line.split("\t");
+    if (f.length < 10) continue;
+    const fips = f[1].trim();
+    const lat = parseFloat(f[8]);
+    const lon = parseFloat(f[9]);
+    if (!/^\d{5}$/.test(fips) || !Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+    counties.set(fips, { lat, lon });
+  }
+  if (counties.size < 3000) throw new Error(`drought: gazetteer parse got only ${counties.size} counties`);
+  // USDM weekly rows: accumulate the D2 column (USDM columns are cumulative —
+  // "D2" IS the percent area in D2–D4) / 100 per county. Raw weekly rows are
+  // never retained. F = mean over all weekly maps 2000–2022.
+  const acc = new Map<string, { sum: number; n: number }>();
+  for (const st of USDM_STATES) {
+    const url = `${USDM_BASE}?aoi=${st}&startdate=${USDM_START}&enddate=${USDM_END}&statisticsType=1`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(600_000) });
+    if (!res.ok) throw new Error(`drought: HTTP ${res.status} for aoi=${st}`);
+    const lines = (await res.text()).split("\n");
+    const head = lines[0].split(",");
+    const col = (name: string): number => {
+      const i = head.indexOf(name);
+      if (i < 0) throw new Error(`drought: column ${name} missing for aoi=${st}`);
+      return i;
+    };
+    const iFips = col("FIPS");
+    const iD2 = col("D2");
+    let rows = 0;
+    for (let r = 1; r < lines.length; r++) {
+      const line = lines[r].trim();
+      if (!line) continue;
+      const f = line.split(",");
+      const fips = f[iFips];
+      if (!fips) continue;
+      const d2 = parseFloat(f[iD2]);
+      if (!Number.isFinite(d2)) continue;
+      const a = acc.get(fips);
+      if (a) {
+        a.sum += d2 / 100;
+        a.n += 1;
+      } else {
+        acc.set(fips, { sum: d2 / 100, n: 1 });
+      }
+      rows++;
+    }
+    console.log(`drought: ${st} ${rows} weekly rows`);
+  }
+  // Rasterize onto the 0.25° U.S. grid: each cell takes the F of the nearest
+  // county internal point within 1.0°; NaN otherwise (outside the U.S.).
+  const pts: { lat: number; lon: number; f: number }[] = [];
+  for (const [fips, c] of counties) {
+    const a = acc.get(fips);
+    if (!a || a.n === 0) continue;
+    if (c.lat < 18 || c.lat > 72 || c.lon < -170 || c.lon > -64) continue;
+    pts.push({ lat: c.lat, lon: c.lon, f: Math.min(1, Math.max(0, a.sum / a.n)) });
+  }
+  if (pts.length < 2500) throw new Error(`drought: only ${pts.length} counties matched USDM rows`);
+  const buckets = new Map<string, { lat: number; lon: number; f: number }[]>();
+  for (const p of pts) {
+    const key = `${Math.floor((p.lat - 18) / US_STEP)}|${Math.floor((p.lon + 170) / US_STEP)}`;
+    const b = buckets.get(key);
+    if (b) b.push(p);
+    else buckets.set(key, [p]);
+  }
+  const grid = new Float32Array(US_NX * US_NY).fill(NaN);
+  const REACH = 1.0;
+  const SPAN = Math.ceil(REACH / US_STEP);
+  for (let r = 0; r < US_NY; r++) {
+    const lat = US_LAT0 - r * US_STEP;
+    for (let c = 0; c < US_NX; c++) {
+      const lon = US_LON0 + c * US_STEP;
+      const br = Math.floor((lat - 18) / US_STEP);
+      const bc = Math.floor((lon + 170) / US_STEP);
+      let best: { f: number; dist2: number } | null = null;
+      for (let dr = -SPAN; dr <= SPAN; dr++) {
+        for (let dc = -SPAN; dc <= SPAN; dc++) {
+          const b = buckets.get(`${br + dr}|${bc + dc}`);
+          if (!b) continue;
+          for (const p of b) {
+            const dLat = Math.abs(p.lat - lat);
+            const dLon = Math.abs(p.lon - lon);
+            if (dLat > REACH || dLon > REACH) continue;
+            const dist2 = dLat * dLat + dLon * dLon;
+            if (!best || dist2 < best.dist2) best = { f: p.f, dist2 };
+          }
+        }
+      }
+      if (best) grid[r * US_NX + c] = best.f;
+    }
+  }
+  const meta: GridMeta = {
+    kind: "usdm_drought",
+    nx: US_NX,
+    ny: US_NY,
+    lon0: US_LON0,
+    lat0: US_LAT0,
+    dLon: US_STEP,
+    dLat: -US_STEP,
+    source: "U.S. Drought Monitor (Univ. of Nebraska-Lincoln / NOAA / USDA) — county percent-area in D2–D4, weekly 2000–2022",
+    source_url: `${USDM_BASE}?aoi=<STATE>&startdate=01/01/2000&enddate=12/31/2022&statisticsType=1`,
+    variable: "F — mean share (0–1) of county area in D2–D4 over all weekly USDM maps 2000–2022",
+    units: "fraction 0–1",
+    period: "2000-01-04 to 2022-12-27 (weekly USDM maps)",
+    retrieved_at: new Date().toISOString(),
+    notes:
+      "drought.md fallback 1 (SPEI-GDM primary unreachable from deployment box). County F = mean of the USDM D2 column " +
+      "(cumulative percent area in D2–D4)/100 over every weekly map 2000–2022; county internal points from the Census " +
+      "2020 Gazetteer; 0.25° grid cell = nearest county internal point within 1.0°; NaN = outside the U.S. / no county nearby. " +
+      "Always scored low_confidence; U.S.-only county-level substitution.",
+  };
+  writeFileSync(f32Path, Buffer.from(grid.buffer, grid.byteOffset, grid.byteLength));
+  writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  let valid = 0;
+  for (let i = 0; i < grid.length; i++) if (!Number.isNaN(grid[i])) valid++;
+  console.log(`drought: ${pts.length} counties with USDM rows, ${valid} grid cells`);
+}
+
+// ---------------------------------------------------------------------------
+// LANDSLIDE — ThinkHazard! (GFDRR) landslide hazard level per U.S. county
+// (substitute source: NASA GLC + SEDAC are unreachable from this box)
+// ---------------------------------------------------------------------------
+const TH_BASE = "https://thinkhazard.org";
+const TH_UA = "ClimaScope-hazard-refresh/1.0";
+const TH_STATES = [
+  "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado", "Connecticut", "Delaware",
+  "District of Columbia", "Florida", "Georgia", "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa",
+  "Kansas", "Kentucky", "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota",
+  "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire", "New Jersey",
+  "New Mexico", "New York", "North Carolina", "North Dakota", "Ohio", "Oklahoma", "Oregon",
+  "Pennsylvania", "Puerto Rico", "Rhode Island", "South Carolina", "South Dakota", "Tennessee",
+  "Texas", "Utah", "Vermont", "Virginia", "Washington", "West Virginia", "Wisconsin", "Wyoming",
+];
+// ThinkHazard's 4-level qualitative scale → landslide.md banding (rank 1–4).
+const TH_LEVEL_RANK: Record<string, number> = { VLO: 1, LOW: 2, MED: 3, HIG: 4 };
+const MERC_R = 6378137;
+
+type LatLonPoly = { outer: number[][]; holes: number[][][] };
+type ThFeature = {
+  name: string;
+  level: number;
+  isParent: boolean;
+  bbox: [number, number, number, number];
+  polys: LatLonPoly[];
+};
+
+/** GeoJSON geometry (Web Mercator, EPSG:3857) → lon/lat polygons. */
+function geometryToPolys(geom: { type: string; coordinates: unknown }): LatLonPoly[] {
+  const conv = (pt: number[]): number[] => [
+    (pt[0] / MERC_R) * (180 / Math.PI),
+    (2 * Math.atan(Math.exp(pt[1] / MERC_R)) - Math.PI / 2) * (180 / Math.PI),
+  ];
+  const polys: LatLonPoly[] = [];
+  const addPolygon = (rings: number[][][]): void => {
+    if (!rings || rings.length === 0) return;
+    polys.push({ outer: rings[0].map(conv), holes: rings.slice(1).map((h) => h.map(conv)) });
+  };
+  if (geom.type === "Polygon") addPolygon(geom.coordinates as number[][][]);
+  else if (geom.type === "MultiPolygon") for (const p of geom.coordinates as number[][][][]) addPolygon(p);
+  return polys;
+}
+
+function pointInRing(lon: number, lat: number, ring: number[][]): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    if (yi > lat !== yj > lat && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+function pointInFeature(lon: number, lat: number, f: ThFeature): boolean {
+  if (lon < f.bbox[0] || lon > f.bbox[2] || lat < f.bbox[1] || lat > f.bbox[3]) return false;
+  for (const p of f.polys) {
+    if (!pointInRing(lon, lat, p.outer)) continue;
+    let inHole = false;
+    for (const h of p.holes) if (pointInRing(lon, lat, h)) inHole = true;
+    if (!inHole) return true;
+  }
+  return false;
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+async function thinkhazardStateCode(name: string): Promise<number | null> {
+  const res = await fetch(`${TH_BASE}/en/administrativedivision?q=${encodeURIComponent(name)}`, {
+    headers: { "User-Agent": TH_UA },
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`thinkhazard search HTTP ${res.status} for ${name}`);
+  const j = (await res.json()) as {
+    data?: { code: number; admin0?: string; admin1?: string; admin2?: string }[];
+  };
+  const hit = (j.data ?? []).find(
+    (r) =>
+      r.admin2 == null &&
+      ((r.admin0 === "United States of America" && r.admin1 === name) ||
+        (name === "Puerto Rico" && r.admin0 === "Puerto Rico (U.S.)"))
+  );
+  return hit ? hit.code : null;
+}
+
+async function thinkhazardLandslide(): Promise<void> {
+  mkdirSync(HAZARD_CACHE_DIR, { recursive: true });
+  const f32Path = join(HAZARD_CACHE_DIR, "thinkhazard_landslide.f32");
+  const metaPath = join(HAZARD_CACHE_DIR, "thinkhazard_landslide.meta.json");
+  if (existsSync(f32Path) && !FORCE) {
+    console.log("landslide: ThinkHazard cache already present");
+    return;
+  }
+  // One request per state: /en/report/{code}/LS.geojson returns the state AND
+  // its county-level divisions, each with its own landslide hazard level.
+  const features: ThFeature[] = [];
+  const stateCodes: Record<string, number> = {};
+  const missing: string[] = [];
+  let requests = 0;
+  for (const name of TH_STATES) {
+    const code = await thinkhazardStateCode(name);
+    requests++;
+    await sleep(80);
+    if (code == null) {
+      missing.push(name);
+      continue;
+    }
+    stateCodes[name] = code;
+    const res = await fetch(`${TH_BASE}/en/report/${code}/LS.geojson`, {
+      headers: { "User-Agent": TH_UA },
+      signal: AbortSignal.timeout(120_000),
+    });
+    requests++;
+    await sleep(80);
+    if (!res.ok) throw new Error(`thinkhazard geojson HTTP ${res.status} for ${name} (${code})`);
+    const j = (await res.json()) as {
+      features?: { properties?: Record<string, unknown>; geometry?: { type: string; coordinates: unknown } }[];
+    };
+    let added = 0;
+    for (const ft of j.features ?? []) {
+      const props = ft.properties ?? {};
+      const rank = TH_LEVEL_RANK[String(props.hazardLevelMnemonic ?? "")];
+      if (!rank || !ft.geometry) continue;
+      const polys = geometryToPolys(ft.geometry);
+      if (polys.length === 0) continue;
+      let minLon = 180, maxLon = -180, minLat = 90, maxLat = -90;
+      for (const p of polys)
+        for (const [x, y] of p.outer) {
+          if (x < minLon) minLon = x;
+          if (x > maxLon) maxLon = x;
+          if (y < minLat) minLat = y;
+          if (y > maxLat) maxLat = y;
+        }
+      features.push({
+        name: String(props.name ?? ""),
+        level: rank,
+        isParent: Number(props.code) === code,
+        bbox: [minLon, minLat, maxLon, maxLat],
+        polys,
+      });
+      added++;
+    }
+    console.log(`landslide: ${name} (${code}) → ${added} division features`);
+  }
+  if (missing.length > 3) throw new Error(`landslide: could not resolve ${missing.length} states: ${missing.join(", ")}`);
+  if (features.length < 500) throw new Error(`landslide: only ${features.length} division features parsed`);
+  // County features first, parent-state features last (fallback where a county
+  // has no ThinkHazard level).
+  const ordered = features.filter((f) => !f.isParent).concat(features.filter((f) => f.isParent));
+  const grid = new Float32Array(US_NX * US_NY).fill(NaN);
+  for (let r = 0; r < US_NY; r++) {
+    const lat = US_LAT0 - r * US_STEP;
+    for (let c = 0; c < US_NX; c++) {
+      const lon = US_LON0 + c * US_STEP;
+      for (const f of ordered) {
+        if (pointInFeature(lon, lat, f)) {
+          grid[r * US_NX + c] = f.level;
+          break;
+        }
+      }
+    }
+  }
+  const meta: GridMeta = {
+    kind: "thinkhazard_landslide",
+    nx: US_NX,
+    ny: US_NY,
+    lon0: US_LON0,
+    lat0: US_LAT0,
+    dLon: US_STEP,
+    dLat: -US_STEP,
+    source: "ThinkHazard! (GFDRR) landslide hazard level per U.S. county (admin divisions)",
+    source_url: `${TH_BASE}/en/report/<state-code>/LS.geojson`,
+    variable: "ThinkHazard landslide hazard level rank: VLO→1, LOW→2, MED→3, HIG→4",
+    units: "level rank 1–4",
+    period: "ThinkHazard! static assessment (current on site at retrieval)",
+    retrieved_at: new Date().toISOString(),
+    notes:
+      "GLC unreachable from deployment box; ThinkHazard (GFDRR) level used as the substitute source (landslide.md lists " +
+      "ThinkHazard as an optional cross-check; the SEDAC primary and the NASA GLC export are unreachable). County-level " +
+      "divisions where ThinkHazard has them, else the state feature. 0.25° grid cell = containing division polygon; " +
+      "NaN = outside the U.S. / no ThinkHazard level. 4-level qualitative scale ⇒ cannot reach band 5. Always scored low_confidence.",
+  };
+  writeFileSync(f32Path, Buffer.from(grid.buffer, grid.byteOffset, grid.byteLength));
+  writeFileSync(metaPath, JSON.stringify(meta, null, 2));
+  let valid = 0;
+  for (let i = 0; i < grid.length; i++) if (!Number.isNaN(grid[i])) valid++;
+  console.log(
+    `landslide: ${features.length} division features from ${Object.keys(stateCodes).length} states (${requests} requests; missing: ${missing.join(", ") || "none"}), ${valid} grid cells`
+  );
+}
+
 async function main(): Promise<void> {
   console.log(`hazard cache → ${HAZARD_CACHE_DIR}`);
   mkdirSync(HAZARD_CACHE_DIR, { recursive: true });
@@ -629,6 +987,8 @@ async function main(): Promise<void> {
   if (!ONLY || ONLY === "heat") await runStep("heat", worldclim);
   if (!ONLY || ONLY === "fire") await runStep("fire", gfwed);
   if (!ONLY || ONLY === "snow") await runStep("snow", nceiSnow);
+  if (!ONLY || ONLY === "drought") await runStep("drought", usdmDrought);
+  if (!ONLY || ONLY === "landslide") await runStep("landslide", thinkhazardLandslide);
   console.log(`done: ${done.join(", ") || "none"}${failed.length ? `; FAILED: ${failed.join("; ")}` : ""}`);
   if (failed.length) process.exitCode = 2;
 }

@@ -500,8 +500,8 @@ export type StructureLayers = {
   drought?: ((lat: number, lon: number) => { f: number } | null) | null;
   /** NCEI normals station snow-depth climatology sampler; null ⇒ cache absent (fallback). */
   snow?: ((lat: number, lon: number) => { depthCm: number } | null) | null;
-  /** NASA Global Landslide Catalog event sampler; null ⇒ cache absent (fallback). */
-  landslide?: ((lat: number, lon: number) => { events: number } | null) | null;
+  /** ThinkHazard (GFDRR) landslide level sampler; null ⇒ cache absent (fallback). */
+  landslide?: ((lat: number, lon: number) => { level: number } | null) | null;
 };
 
 function percentOf(n: number, total: number): number {
@@ -766,29 +766,31 @@ export function evaluateStructure(
         break;
       }
       case "LANDSLIDE": {
-        // Real-data path: NASA Global Landslide Catalog event-density proxy
-        // from the hazard cache — landslide.md fallback 1, because the SEDAC
-        // hazard layer (DOI 10.7927/H4P848VZ) is unreachable. Spec rule:
-        // score 3 if ≥1 catalog event within 10 km, else 1; both flagged
-        // low_confidence.
+        // Real-data path: ThinkHazard! (GFDRR) landslide hazard level from the
+        // hazard cache — the substitute source, because both landslide.md's
+        // primary (SEDAC Global Landslide Hazard Distribution) and its GLC
+        // event catalog are unreachable from the deployment box. ThinkHazard's
+        // 4-level qualitative scale maps to the spec's 1–5 bands as
+        // Very low→1, Low→2, Medium→3, High→4 (no 5: the scale has no "very
+        // high" class); always low_confidence.
         const sampled = layers.landslide?.(lat, lon) ?? null;
         if (sampled) {
-          const score = sampled.events >= 1 ? 3 : 1;
+          const level = Math.min(4, Math.max(1, Math.round(sampled.level)));
           out.push({
             d,
-            score,
+            score: level,
             missing: false,
             low_confidence: true,
             coverage_ok: true,
             dataset:
-              "NASA Global Landslide Catalog event-density proxy, events within 10 km (landslide.md fallback 1) — real cached data",
-            resolution_km: 10,
-            attribution:
-              "NASA Global Landslide Catalog (Kirschbaum et al. 2010, 2015) — citation required",
+              "ThinkHazard! (GFDRR) landslide hazard level per U.S. state — substitute source for NASA GLC / SEDAC (unreachable) — real cached data",
+            resolution_km: 100,
+            attribution: "ThinkHazard! (GFDRR) — https://thinkhazard.org/ (site terms)",
             note:
-              "susceptibility raster (SEDAC) unreachable; event-density proxy cannot exceed 3; " +
-              "absence of catalog events ≠ absence of hazard",
-            raw: sampled.events,
+              "GLC unreachable from deployment box; ThinkHazard (GFDRR) level used: " +
+              "Very low→1, Low→2, Medium→3, High→4; U.S.-only, state-level (state = max of its districts); " +
+              "qualitative level cannot exceed band 4",
+            raw: level,
           });
           break;
         }
@@ -1037,7 +1039,7 @@ export async function runAnalysisForArea(
           ? "U.S. Drought Monitor county D2–D4 percent-area 2000–2022 (fallback 1)"
           : "not available in this deployment",
         LANDSLIDE: layers.landslide
-          ? "NASA Global Landslide Catalog event-density proxy (fallback 1)"
+          ? "ThinkHazard! (GFDRR) landslide hazard level per U.S. state (substitute — GLC unreachable)"
           : "not available in this deployment",
       },
     };

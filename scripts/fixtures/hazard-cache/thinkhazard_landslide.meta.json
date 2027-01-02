@@ -1,0 +1,16 @@
+{
+  "kind": "thinkhazard_landslide",
+  "nx": 12,
+  "ny": 8,
+  "lon0": -90,
+  "lat0": 1.5,
+  "dLon": 0.5,
+  "dLat": -0.5,
+  "source": "TEST FIXTURE — synthetic ThinkHazard landslide level ranks",
+  "source_url": "fixture://test",
+  "variable": "ThinkHazard landslide hazard level rank (VLO→1, LOW→2, MED→3, HIG→4)",
+  "units": "level rank 1–4",
+  "period": "synthetic",
+  "retrieved_at": "1970-01-01T00:00:00.000Z",
+  "notes": "Committed test fixture (tiny synthetic grid), NOT real data."
+}

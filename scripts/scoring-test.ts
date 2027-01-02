@@ -342,20 +342,41 @@ console.log("hazard cache (fixture-backed) — drought, landslide, snow-load:");
   check("snow no-cell fallback coverage_ok", snowNone.coverage_ok, false);
   check("snow no-cell fallback low_confidence", snowNone.low_confidence, true);
 
-  // LANDSLIDE — landslide.md fallback 1 (GLC event-density proxy):
-  // score 3 if ≥1 catalog event within 10 km, else 1; both low_confidence
-  const landNear = dimIn("alpine", 1.5, -90, "LANDSLIDE");
-  check("landslide event at point → 3", landNear.score, 3);
-  check("landslide real-path provenance", landNear.dataset?.startsWith("NASA Global Landslide Catalog event-density proxy"), true);
-  check("landslide real-path flagged low_confidence", landNear.low_confidence, true);
-  check("landslide real-path coverage_ok", landNear.coverage_ok, true);
-  check("landslide real-path raw = events within 10 km", landNear.raw, 1);
-  check("landslide event 2.2 km away → 3", dimIn("alpine", 1.5, -89.5, "LANDSLIDE").score, 3);
-  const landFar = dimIn("alpine", 1.0, -90, "LANDSLIDE"); // nearest event 22 km away
-  check("landslide event 22 km away → 1", landFar.score, 1);
-  check("landslide no events → raw 0", landFar.raw, 0);
-  check("landslide no events still low_confidence", landFar.low_confidence, true);
-  check("landslide far from events → 1", dimIn("alpine", 1.5, -80, "LANDSLIDE").score, 1);
+  // LANDSLIDE — ThinkHazard (GFDRR) landslide hazard level, the substitute
+  // source because the NASA GLC export and SEDAC are unreachable. ThinkHazard's
+  // 4-level scale maps to the spec bands: Very low→1, Low→2, Medium→3, High→4
+  // (no band 5: the qualitative scale has no "very high" class); always
+  // low_confidence; provenance names the substitution.
+  const landCases: [string, number, number, number][] = [
+    ["level 1 (VLO) → 1", 1.5, -90, 1],
+    ["level 2 (LOW) → 2", 1.5, -89.5, 2],
+    ["level 3 (MED) → 3", 1.5, -89, 3],
+    ["level 4 (HIG) → 4", 1.5, -88.5, 4],
+    ["level 1 (VLO) → 1 (row 1)", 1.0, -90, 1],
+    ["level 3 (MED) → 3 (row 1)", 1.0, -88, 3],
+    ["level 4 (HIG) → 4 (row 1)", 1.0, -86.5, 4],
+  ];
+  for (const [name, lat, lon, want] of landCases) {
+    check(`landslide ${name}`, dimIn("alpine", lat, lon, "LANDSLIDE").score, want);
+  }
+  const landReal = dimIn("alpine", 1.5, -89, "LANDSLIDE");
+  check("landslide real-path provenance", landReal.dataset?.startsWith("ThinkHazard! (GFDRR) landslide hazard level"), true);
+  check("landslide provenance flags the substitution (GLC unreachable)", landReal.note?.includes("GLC unreachable") && landReal.note?.includes("ThinkHazard (GFDRR) level used"), true);
+  check("landslide provenance names the substitute source", landReal.dataset?.includes("substitute"), true);
+  check("landslide real-path flagged low_confidence", landReal.low_confidence, true);
+  check("landslide real-path coverage_ok", landReal.coverage_ok, true);
+  check("landslide real-path raw = ThinkHazard level", landReal.raw, 3);
+  check("landslide attribution credits ThinkHazard (GFDRR)", landReal.attribution?.includes("ThinkHazard"), true);
+  check("landslide high level (HIG) raw = 4", dimIn("alpine", 1.5, -88.5, "LANDSLIDE").raw, 4);
+  // NaN cell (outside the U.S. / no ThinkHazard level) → unchanged "not assessed" fallback
+  const landNone = dimIn("alpine", 1.5, -88, "LANDSLIDE");
+  check("landslide no-cell fallback score", landNone.score, null);
+  check("landslide no-cell fallback missing", landNone.missing, true);
+  check("landslide no-cell fallback label unchanged", landNone.dataset, "not ingested — Global Landslide Hazard Distribution (SEDAC, DOI 10.7927/H4P848VZ)");
+  check("landslide no-cell fallback coverage_ok", landNone.coverage_ok, false);
+  check("landslide no-cell fallback low_confidence", landNone.low_confidence, true);
+  const landOut = dimIn("alpine", 0.0, -90, "LANDSLIDE"); // row 2+ is NaN (outside coverage)
+  check("landslide outside coverage → not assessed", landOut.missing, true);
 
   // fallback path when the cache is absent (empty dir ⇒ samplers null)
   const { mkdtempSync } = await import("node:fs");
@@ -412,7 +433,7 @@ console.log("hazard cache (fixture-backed) — drought, landslide, snow-load:");
   check("sources JSON records real drought source", JSON.stringify(aridSources).includes("U.S. Drought Monitor"), true);
   const alpineDims = evaluateStructure(1.5, -90, { climate: "alpine", ...baseLayers } as StructureLayers);
   check("sources JSON records real snow source", JSON.stringify(alpineDims).includes("NOAA/NCEI U.S. Climate Normals"), true);
-  check("sources JSON records real landslide source", JSON.stringify(alpineDims).includes("NASA Global Landslide Catalog"), true);
+  check("sources JSON records real landslide source (ThinkHazard substitute)", JSON.stringify(alpineDims).includes("ThinkHazard! (GFDRR)"), true);
   for (const [climate, dims] of [["arid", aridDims], ["alpine", alpineDims]] as const) {
     const c = combine(climate, dims);
     check(`combine (${climate}) with new real dims: R in 1..5`, Number.isInteger(c.R) && c.R >= 1 && c.R <= 5, true);
